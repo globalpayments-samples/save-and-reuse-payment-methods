@@ -1,4 +1,5 @@
 using GlobalPayments.Api.Entities;
+using GlobalPayments.Api.Entities.Enums;
 using GlobalPayments.Api.PaymentMethods;
 using System.Text.RegularExpressions;
 
@@ -42,6 +43,26 @@ public static class PaymentUtils
     }
 
     /// <summary>
+    /// Switch a verified single use token to multi use with the SDK's UpdateToken()
+    /// </summary>
+    private static string MakeTokenMultiUse(CreditCardData card, CardDetails cardDetails)
+    {
+        // GP API wants the card expiry on a token update
+        if (int.TryParse(cardDetails.ExpiryMonth, out var expMonth)) card.ExpMonth = expMonth;
+        if (int.TryParse(cardDetails.ExpiryYear, out var expYear)) card.ExpYear = expYear < 100 ? 2000 + expYear : expYear;
+
+        var update = card.UpdateToken()
+            .WithPaymentMethodUsageMode(PaymentMethodUsageMode.Multiple)
+            .Execute();
+
+        if (update.TokenUsageMode != PaymentMethodUsageMode.Multiple)
+        {
+            throw new Exception("Multi-use token creation failed: GP API did not make the token multi use");
+        }
+        return card.Token;
+    }
+
+    /// <summary>
     /// Create multi-use token with customer data attached (GP API)
     /// Uses Verify to convert single-use to multi-use token (card brand-approved $0 auth)
     /// </summary>
@@ -70,8 +91,8 @@ public static class PaymentUtils
                 // Verify to convert single-use to multi-use token
                 // Using Verify (not a minimal charge) is the card brand-approved method for card-save flows.
                 // Flag as Cardholder Initiated (CIT), First in sequence — required by Visa/Mastercard/Amex
-                // for Credentials on File (COF) compliance. Store the returned SchemeId (network transaction ID)
-                // and pass it as SchemeId on every subsequent merchant-initiated charge.
+                // for Credentials on File (COF) compliance. Store the returned card brand reference
+                // and send it with every subsequent merchant-initiated charge.
                 var storedCredential = new StoredCredential
                 {
                     Type = StoredCredentialType.Unscheduled,
@@ -90,7 +111,13 @@ public static class PaymentUtils
                     response.ResponseMessage == "VERIFIED")
                 {
                     var brand = DetermineCardBrandFromType(cardDetails.CardType ?? "");
-                    var multiUseToken = response.Token ?? paymentToken;
+                    // The .NET SDK sends no storage_mode on a Verify of a token, so GP API returns no
+                    // new token and the one from the form stays single use. Switch it to multi use.
+                    var multiUseToken = response.Token;
+                    if (string.IsNullOrEmpty(multiUseToken))
+                    {
+                        multiUseToken = MakeTokenMultiUse(card, cardDetails);
+                    }
 
                     return new MultiUseTokenResult
                     {
@@ -100,7 +127,7 @@ public static class PaymentUtils
                         ExpiryMonth = cardDetails.ExpiryMonth ?? "",
                         ExpiryYear = cardDetails.ExpiryYear ?? "",
                         CustomerData = customerData,
-                        NetworkTransactionId = response.SchemeId  // Store for COF on subsequent charges
+                        NetworkTransactionId = response.CardBrandTransactionId  // Store for COF on subsequent charges
                     };
                 }
                 else

@@ -1,11 +1,13 @@
 package com.globalpayments.example;
 
 import com.global.api.ServicesContainer;
+import com.global.api.builders.AuthorizationBuilder;
 import com.global.api.entities.Address;
 import com.global.api.entities.StoredCredential;
 import com.global.api.entities.Transaction;
 import com.global.api.entities.enums.Channel;
 import com.global.api.entities.enums.Environment;
+import com.global.api.entities.enums.PaymentMethodUsageMode;
 import com.global.api.entities.enums.StoredCredentialInitiator;
 import com.global.api.entities.enums.StoredCredentialSequence;
 import com.global.api.entities.enums.StoredCredentialType;
@@ -158,20 +160,24 @@ public class PaymentUtils {
     public static Map<String, Object> processPaymentWithSDK(String storedPaymentToken, BigDecimal amount, String currency, String networkTransactionId) throws Exception {
         try {
             // Credentials on File: MIT/Subsequent flags required by Visa/Mastercard/Amex
-            // SchemeId links this charge back to the original cardholder-initiated Verify
+            // The card brand reference from the original Verify links this charge back to it
             StoredCredential storedCredential = new StoredCredential()
                     .setType(StoredCredentialType.Unscheduled)
                     .setInitiator(StoredCredentialInitiator.Merchant)
-                    .setSequence(StoredCredentialSequence.Subsequent)
-                    .setSchemeId(networkTransactionId);
+                    .setSequence(StoredCredentialSequence.Subsequent);
 
             CreditCardData card = new CreditCardData();
             card.setToken(storedPaymentToken);
 
-            Transaction response = card.charge(amount)
+            AuthorizationBuilder builder = card.charge(amount)
                     .withCurrency(currency)
-                    .withStoredCredential(storedCredential)
-                    .execute();
+                    .withStoredCredential(storedCredential);
+
+            if (networkTransactionId != null && !networkTransactionId.isEmpty()) {
+                builder = builder.withCardBrandStorage(StoredCredentialInitiator.Merchant, networkTransactionId);
+            }
+
+            Transaction response = builder.execute();
 
             if ("SUCCESS".equals(response.getResponseCode()) &&
                 "CAPTURED".equals(response.getResponseMessage())) {
@@ -213,14 +219,14 @@ public class PaymentUtils {
         public String country;
 
         public CustomerData(Map<String, String> data) {
-            this.firstName = data.getOrDefault("first_name", "");
-            this.lastName = data.getOrDefault("last_name", "");
+            this.firstName = data.getOrDefault("firstName", data.getOrDefault("first_name", ""));
+            this.lastName = data.getOrDefault("lastName", data.getOrDefault("last_name", ""));
             this.email = data.getOrDefault("email", "");
             this.phone = data.getOrDefault("phone", "");
-            this.streetAddress = data.getOrDefault("street_address", "");
+            this.streetAddress = data.getOrDefault("streetAddress", data.getOrDefault("street_address", ""));
             this.city = data.getOrDefault("city", "");
             this.state = data.getOrDefault("state", "");
-            this.billingZip = data.getOrDefault("billing_zip", "");
+            this.billingZip = data.getOrDefault("billingZip", data.getOrDefault("billing_zip", ""));
             this.country = data.getOrDefault("country", "");
         }
     }
@@ -259,6 +265,20 @@ public class PaymentUtils {
         }
     }
 
+    /**
+     * Switch a verified single use token to multi use with the SDK's updateToken().
+     */
+    private static String makeTokenMultiUse(CreditCardData card) throws Exception {
+        Transaction update = card.updateToken()
+                .withPaymentMethodUsageMode(PaymentMethodUsageMode.MULTIPLE)
+                .execute();
+
+        if (update.getTokenUsageMode() != PaymentMethodUsageMode.MULTIPLE) {
+            throw new Exception("Multi-use token creation failed: GP API did not make the token multi use");
+        }
+        return card.getToken();
+    }
+
     public static MultiUseTokenResult createMultiUseTokenWithCustomer(String paymentToken, CustomerData customerData, CardDetails cardDetails) throws Exception {
         try {
             CreditCardData card = new CreditCardData();
@@ -288,7 +308,12 @@ public class PaymentUtils {
             if ("SUCCESS".equals(response.getResponseCode()) &&
                 "VERIFIED".equals(response.getResponseMessage())) {
                 String brand = determineCardBrandFromType(cardDetails.cardType);
-                String finalToken = response.getToken() != null ? response.getToken() : paymentToken;
+                // The Java SDK sends no storage_mode on a Verify of a token, so GP API returns no
+                // new token and the one from the form stays single use. Switch it to multi use.
+                String finalToken = response.getToken();
+                if (finalToken == null || finalToken.isEmpty()) {
+                    finalToken = makeTokenMultiUse(card);
+                }
 
                 System.out.println("✅ MULTI-USE TOKEN CREATION SUCCESS:");
                 System.out.println("   ⏰ Timestamp: " + LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
@@ -307,7 +332,7 @@ public class PaymentUtils {
                     cardDetails.expiryMonth,
                     cardDetails.expiryYear,
                     customerData,
-                    response.getSchemeId()
+                    response.getCardBrandTransactionId()
                 );
             } else {
                 throw new Exception("Multi-use token creation failed: " + (response.getResponseMessage() != null ? response.getResponseMessage() : "Unknown error"));

@@ -448,7 +448,14 @@ public class Program
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"Multi-use token creation error: {ex.Message}");
-                    mockModeEnabled = true;
+                    // A card that fails verification must not be saved, and live mode stays on
+                    return Results.Json(new ApiResponse<object>
+                    {
+                        Success = false,
+                        Message = $"Card could not be saved: {ex.Message}",
+                        ErrorCode = "VERIFICATION_FAILED",
+                        Timestamp = DateTime.UtcNow
+                    }, statusCode: 422);
                 }
             }
 
@@ -559,26 +566,36 @@ public class Program
             try
             {
                 // Credentials on File: MIT/Subsequent flags required by Visa/Mastercard/Amex
-                // SchemeId links this charge back to the original cardholder-initiated Verify
+                // The card brand reference from the original Verify links this charge back to it
                 var storedCredential = new StoredCredential
                 {
                     Type = StoredCredentialType.Unscheduled,
                     Initiator = StoredCredentialInitiator.Merchant,
-                    Sequence = StoredCredentialSequence.Subsequent,
-                    SchemeId = paymentMethod.NetworkTransactionId
+                    Sequence = StoredCredentialSequence.Subsequent
                 };
                 var card = new CreditCardData { Token = paymentMethod.StoredPaymentToken };
-                var response = card.Charge(amount)
+                var builder = card.Charge(amount)
                     .WithCurrency("USD")
-                    .WithStoredCredential(storedCredential)
-                    .Execute();
+                    .WithStoredCredential(storedCredential);
+
+                if (!string.IsNullOrEmpty(paymentMethod.NetworkTransactionId))
+                {
+                    builder = builder.WithCardBrandStorage(StoredCredentialInitiator.Merchant, paymentMethod.NetworkTransactionId);
+                }
+
+                var response = builder.Execute();
+
+                if (response.ResponseCode != "SUCCESS" || response.ResponseMessage != "CAPTURED")
+                {
+                    throw new Exception($"Payment failed: {response.ResponseMessage ?? "Unknown error"}");
+                }
 
                 return new ChargeResponseData
                 {
                     TransactionId = response.TransactionId ?? "",
                     Amount = amount,
                     Currency = "USD",
-                    Status = response.ResponseCode == "SUCCESS" ? "approved" : "declined",
+                    Status = "approved",
                     ResponseCode = response.ResponseCode ?? "",
                     ResponseMessage = response.ResponseMessage ?? "",
                     Timestamp = DateTime.UtcNow,
